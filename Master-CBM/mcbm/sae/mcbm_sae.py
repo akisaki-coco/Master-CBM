@@ -19,8 +19,8 @@ SAE の形・損失・学習の回し方は M-CBM 公式 (M-CBM-main/mcbm/script
   sae_m<m>.pt (選んだ SAE)  fig_summary.png  fig_grid.png (λ と学習率: 再構成誤差・L0・recovered CE・recovered acc/BMAC)  fig_density.png (反応頻度の分布, 論文 図 5)
   fig_pruning.png (枝刈り, 論文 図 6)  top_images/m<m>.png (よく反応する画像 5 枚, 論文 図 15〜17)
 
-Usage (CPU で動く。GPU は使わない):
-    python mcbm_sae.py --workers 8
+Usage (CUDA が利用可能なら自動で GPU を使用。--gpu で GPU 番号を指定可能):
+    CUDA_DEVICE_ORDER=PCI_BUS_ID python mcbm_sae.py --gpu 0
 """
 
 import os
@@ -54,15 +54,18 @@ MIN_ACTIVE = 10      # 公式は 25 (ISIC2018 は学習約 1 万枚)。今回は
 # ──────────────────────────── SAE (sparse_autoencoder 1.10.0 と同じ) ────────────
 
 class SAE(torch.nn.Module):
-    def __init__(self, n, m):
+    def __init__(self, n, m, device='cpu'):
         super().__init__()
-        self.tied_bias = torch.nn.Parameter(torch.zeros(n))
-        self.W_enc = torch.nn.Parameter(torch.empty(m, n))
-        self.b_enc = torch.nn.Parameter(torch.zeros(m))
-        torch.nn.init.kaiming_uniform_(self.W_enc, nonlinearity='relu')
-        torch.nn.init.uniform_(self.b_enc, -1 / math.sqrt(n), 1 / math.sqrt(n))
-        self.W_dec = torch.nn.Parameter(torch.empty(n, m))
-        torch.nn.init.normal_(self.W_dec)
+        w_enc = torch.empty(m, n)
+        b_enc = torch.zeros(m)
+        torch.nn.init.kaiming_uniform_(w_enc, nonlinearity='relu')
+        torch.nn.init.uniform_(b_enc, -1 / math.sqrt(n), 1 / math.sqrt(n))
+        w_dec = torch.empty(n, m)
+        torch.nn.init.normal_(w_dec)
+        self.tied_bias = torch.nn.Parameter(torch.zeros(n, device=device))
+        self.W_enc = torch.nn.Parameter(w_enc.to(device))
+        self.b_enc = torch.nn.Parameter(b_enc.to(device))
+        self.W_dec = torch.nn.Parameter(w_dec.to(device))
         self.normalize()
         self.W_dec.register_hook(self._remove_parallel)
 
@@ -91,14 +94,15 @@ def loss_of(sae, x, l1):
 
 
 def train_sae(x_tr, x_va, m, l1, lr, seed):
+    dev = x_tr.device
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     gen = torch.Generator().manual_seed(seed)
-    sae = SAE(x_tr.shape[1], m)
+    sae = SAE(x_tr.shape[1], m, device=dev)
     opt = torch.optim.Adam(sae.parameters(), lr=lr)
     best, best_state, best_epoch, wait = float('inf'), None, 0, 0
     for epoch in range(1, EPOCHS + 1):
         torch.empty((), dtype=torch.int64).random_(generator=gen)      # 公式と同じ乱数の消費 (並びをそろえる)
-        for idx in torch.randperm(len(x_tr), generator=gen).split(BATCH):
+        for idx in torch.randperm(len(x_tr), generator=gen).to(dev).split(BATCH):
             opt.zero_grad()
             loss_of(sae, x_tr[idx], l1).backward()
             opt.step()
@@ -106,7 +110,7 @@ def train_sae(x_tr, x_va, m, l1, lr, seed):
         with torch.no_grad():
             val = float(loss_of(sae, x_va, l1))
         if val < best:
-            best, best_state, best_epoch, wait = val, copy.deepcopy(sae.state_dict()), epoch, 0
+            best, best_state, best_epoch, wait = val, {k: v.detach().clone() for k, v in sae.state_dict().items()}, epoch, 0
         else:
             wait += 1
             if wait >= PATIENCE:
@@ -155,7 +159,7 @@ def prune(sae, d, counts):
 
 def evaluate(sae, d):
     m = len(sae.b_enc)
-    r, ones = {}, torch.ones(m)
+    r, ones = {}, torch.ones(m, device=sae.b_enc.device)
     with torch.no_grad():
         for s in ('train', 'val', 'test'):
             x = d['x_' + s]
@@ -178,15 +182,17 @@ def evaluate(sae, d):
 _D = None
 
 
-def _init(path):
+def _init(path, dev_str='cpu'):
     global _D
     torch.set_num_threads(1)
-    _D = load_data(path)
+    _D = load_data(path, torch.device(dev_str))
 
 
-def load_data(path):
+def load_data(path, device='cpu'):
     z = np.load(path, allow_pickle=True)
-    d = {k: torch.from_numpy(z[k]) for k in ('x_train', 'x_val', 'x_test', 'y_train', 'y_val', 'y_test', 'W', 'b')}
+    d = {k: torch.from_numpy(z[k]).to(device) for k in ('x_train', 'x_val', 'x_test', 'y_train', 'y_val', 'y_test', 'W', 'b')}
+    for k in ('y_train', 'y_val', 'y_test'):
+        d[k] = d[k].long()
     d['files_train'], d['labels_train'] = z['files_train'], z['y_train']
     return d
 
@@ -200,29 +206,34 @@ def run_one(cfg):
                val_total_loss=best, **r, sec=time.time() - t)
     if not keep_model:
         return row
-    return row, {k: v.numpy() for k, v in sae.state_dict().items()}, counts.numpy(), keep.numpy(), curve
+    return row, {k: v.detach().cpu().numpy() for k, v in sae.state_dict().items()}, counts.cpu().numpy(), keep.cpu().numpy(), curve
 
 
 # ──────────────────────────── 特徴の取り出し ─────────────────────────────────────
 
-def extract(args, path):
+def extract(args, path, device):
     sys.path.insert(0, BACKBONE)
     import train_resnet18 as base
     model = base.ResNet18Classifier()
     model.load_state_dict(torch.load(args.checkpoint, map_location='cpu', weights_only=True))
-    model.eval()
+    model = model.to(device).eval()
+    pin = device.type == 'cuda'
     out = {}
     for split in ('train', 'val'):
         ds = base.SoftPalateCancerDataset(args.data_root, split=split, transform=base.get_transform(False))
+        loader = torch.utils.data.DataLoader(ds, batch_size=32, pin_memory=pin)
         with torch.no_grad():
-            x = torch.cat([model.backbone(im).flatten(1) for im, _ in torch.utils.data.DataLoader(ds, batch_size=32)])
+            x = torch.cat([model.backbone(im.to(device, non_blocking=pin)).flatten(1).cpu() for im, _ in loader])
         out[split] = x.numpy(), np.array([int(s['cancer']) for s in ds.samples]), np.array([os.path.join(ds.img_dir, s['filename']) for s in ds.samples])
     x, y, f = out['train']
     tr, va = train_test_split(range(len(x)), test_size=int(round(len(x) * 0.1)), random_state=args.seed, stratify=y)
     head = [l for l in model.modules() if isinstance(l, torch.nn.Linear)][-1]
     np.savez(path, x_train=x[tr], y_train=y[tr], files_train=f[tr], x_val=x[va], y_val=y[va], files_val=f[va],
              x_test=out['val'][0], y_test=out['val'][1], files_test=out['val'][2],
-             W=head.weight.detach().numpy(), b=head.bias.detach().numpy())
+             W=head.weight.detach().cpu().numpy(), b=head.bias.detach().cpu().numpy())
+    del model
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
 
 
 # ──────────────────────────── 選択と図 ────────────────────────────────────────
@@ -342,6 +353,11 @@ def figures(out, runs, sel, detail, d, args):
 
 # ──────────────────────────── Main ────────────────────────────────────────────
 
+def _log_row(i, total, r, say):
+    say(f"[{i}/{total}] m={r['m']} lr={r['lr']:.0e} λ={r['l1']:.0e} | epoch {r['best_epoch']}/{r['last_epoch']} | 再構成 学習 {r['recon_train']:.3f} "
+        f"検証 {r['recon_val']:.3f} | L0 {r['l0_train']:.1f} | recCE {r['rec_ce_val']:.3f} recBMAC {r['rec_bmac_val']:.3f} | 残 {r['n_kept']} 除 {r['n_pruned']} 死 {r['n_dead']}")
+
+
 def main():
     nums = lambda typ: (lambda s: [typ(v) for v in s.split(',')])
     p = argparse.ArgumentParser(description='M-CBM の SAE をモデル C に学習', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -352,9 +368,21 @@ def main():
     p.add_argument('--l1', type=nums(float), default=L1_LIST)
     p.add_argument('--l0_max', type=float, default=20)
     p.add_argument('--seed', type=int, default=42)
-    p.add_argument('--workers', type=int, default=max(1, min(8, os.cpu_count() or 1)))
+    p.add_argument('--gpu', type=str, default=None, help='使う GPU の番号 (CUDA_VISIBLE_DEVICES)')
+    p.add_argument('--device', type=str, default=None, help='実行デバイス (未指定時は cuda が使えれば cuda、なければ cpu)')
+    p.add_argument('--workers', type=int, default=None, help='並列プロセス数 (未指定時は cuda で 4、cpu で最大 8)')
     p.add_argument('--out', default=None)
     args = p.parse_args()
+
+    if args.gpu is not None:
+        os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
+    if args.device is None:
+        args.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = torch.device(args.device)
+    if device.type == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA が利用できません (--device cpu を指定するか GPU 環境で実行してください)')
+    if args.workers is None:
+        args.workers = 4 if device.type == 'cuda' else max(1, min(8, os.cpu_count() or 1))
 
     out = args.out or os.path.join(HERE, 'results', datetime.now().strftime('%Y%m%d_%H%M%S'))
     os.makedirs(out, exist_ok=False)
@@ -365,24 +393,37 @@ def main():
     def say(s):
         print(s, flush=True); log.write(s + '\n'); log.flush()
 
+    gpu_info = f' ({torch.cuda.get_device_name(device)})' if device.type == 'cuda' else ''
+    say(f'使用デバイス: {device}{gpu_info}')
     feat = os.path.join(out, 'features.npz')
-    extract(args, feat)
+    extract(args, feat, device)
     d = load_data(feat)
     say(f"SAE 学習 {len(d['x_train'])} / 検証 {len(d['x_val'])} / 評価 {len(d['x_test'])} 枚, {d['x_train'].shape[1]} 次元")
     grid = [(m, lr, l1, args.seed, False) for m in sorted(args.m, reverse=True) for lr in args.lr for l1 in args.l1]   # 重いものから
     say(f'{len(grid)} 設定 (m {args.m} × 学習率 {args.lr} × λ {args.l1}), workers {args.workers}')
 
     rows = []
-    with mp.get_context('spawn').Pool(args.workers, _init, (feat,)) as pool:
-        for i, r in enumerate(pool.imap_unordered(run_one, grid), 1):
+    if args.workers <= 1:
+        _init(feat, str(device))
+        for i, cfg in enumerate(grid, 1):
+            r = run_one(cfg)
             rows.append(r)
-            say(f"[{i}/{len(grid)}] m={r['m']} lr={r['lr']:.0e} λ={r['l1']:.0e} | epoch {r['best_epoch']}/{r['last_epoch']} | 再構成 学習 {r['recon_train']:.3f} "
-                f"検証 {r['recon_val']:.3f} | L0 {r['l0_train']:.1f} | recCE {r['rec_ce_val']:.3f} recBMAC {r['rec_bmac_val']:.3f} | 残 {r['n_kept']} 除 {r['n_pruned']} 死 {r['n_dead']}")
+            _log_row(i, len(grid), r, say)
         runs = pd.DataFrame(rows).sort_values(['m', 'lr', 'l1']).reset_index(drop=True)
         runs.to_csv(os.path.join(out, 'runs.csv'), index=False)
         sel = select(runs, args.l0_max)
         sel.to_csv(os.path.join(out, 'selected.csv'), index=False)
-        again = pool.map(run_one, [(int(s.m), s.lr, s.l1, args.seed, True) for s in sel.itertuples()], chunksize=1)   # 選んだ設定の重みを残す
+        again = [run_one((int(s.m), s.lr, s.l1, args.seed, True)) for s in sel.itertuples()]
+    else:
+        with mp.get_context('spawn').Pool(args.workers, _init, (feat, str(device))) as pool:
+            for i, r in enumerate(pool.imap_unordered(run_one, grid), 1):
+                rows.append(r)
+                _log_row(i, len(grid), r, say)
+            runs = pd.DataFrame(rows).sort_values(['m', 'lr', 'l1']).reset_index(drop=True)
+            runs.to_csv(os.path.join(out, 'runs.csv'), index=False)
+            sel = select(runs, args.l0_max)
+            sel.to_csv(os.path.join(out, 'selected.csv'), index=False)
+            again = pool.map(run_one, [(int(s.m), s.lr, s.l1, args.seed, True) for s in sel.itertuples()], chunksize=1)   # 選んだ設定の重みを残す
 
     detail, neurons = {}, []
     for (r, state, counts, keep, curve), s in zip(again, sel.itertuples()):
