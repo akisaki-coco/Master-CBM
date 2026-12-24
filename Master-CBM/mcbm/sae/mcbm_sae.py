@@ -16,7 +16,7 @@ SAE の形・損失・学習の回し方は M-CBM 公式 (M-CBM-main/mcbm/script
 
 出力 results/<日時>/
   runs.csv (全設定)  selected.csv (m ごとに選んだ設定)  neurons.csv (選んだ設定のニューロンごと)  features.npz  args.json  log.txt
-  sae_m<m>.pt (選んだ SAE)  fig_summary.png  fig_grid.png (λ と学習率)  fig_density.png (反応頻度の分布, 論文 図 5)
+  sae_m<m>.pt (選んだ SAE)  fig_summary.png  fig_grid.png (λ と学習率: 再構成誤差・L0・recovered CE・recovered acc/BMAC)  fig_density.png (反応頻度の分布, 論文 図 5)
   fig_pruning.png (枝刈り, 論文 図 6)  top_images/m<m>.png (よく反応する画像 5 枚, 論文 図 15〜17)
 
 Usage (CPU で動く。GPU は使わない):
@@ -46,7 +46,7 @@ BACKBONE = os.path.abspath(os.path.join(HERE, '..', '..', 'backbone', 'ResNet-18
 
 M_LIST  = [4, 8, 16, 32, 64, 128, 256, 512, 1024]
 LR_LIST = [1e-4, 3e-4, 1e-3, 3e-3]                                  # 公式: CUB・ISIC 1e-4, ImageNet 1e-3
-L1_LIST = [1e-4, 5e-4, 1e-3, 2e-3, 3e-3, 5e-3, 7e-3, 1e-2]          # 公式: ISIC 5e-4, ImageNet 1e-3, CUB 2e-3
+L1_LIST = [1e-4, 3e-4, 5e-4, 1e-3, 2e-3, 3e-3, 5e-3, 7e-3, 1e-2]    # 公式: ISIC 5e-4, ImageNet 1e-3, CUB 2e-3 (1e-4〜5e-4 の間を補完)
 BATCH, EPOCHS, PATIENCE = 32, 1000, 50
 MIN_ACTIVE = 10      # 公式は 25 (ISIC2018 は学習約 1 万枚)。今回は 288 枚なので 10 に変更 (2026-12-21)
 
@@ -119,16 +119,24 @@ def train_sae(x_tr, x_va, m, l1, lr, seed):
 
 # ──────────────────────────── 指標 (論文 付録 B) ──────────────────────────────────
 
+def _bmac(pred, y):
+    pos, neg = (y == 1), (y == 0)
+    sens = float((pred[pos] == 1).float().mean()) if pos.any() else 0.0
+    spec = float((pred[neg] == 0).float().mean()) if neg.any() else 0.0
+    return 0.5 * (sens + spec) if (pos.any() and neg.any()) else (sens if pos.any() else spec)
+
+
 @torch.no_grad()
 def recovered(sae, d, split, keep):
-    """recovered CE = (L(0) - L(a^)) / (L(0) - L(a)) と recovered accuracy。keep 以外のニューロンは 0 にする。"""
+    """recovered CE = (L(0) - L(a^)) / (L(0) - L(a)) と recovered accuracy (通常 / 均衡正解率 BMAC)。keep 以外のニューロンは 0 にする。"""
     x, y = d['x_' + split], d['y_' + split]
     res = []
     for z in (x, sae.decode(sae.encode(x) * keep), torch.zeros_like(x)):
         logit = F.linear(z, d['W'], d['b'])
-        res.append((float(F.cross_entropy(logit, y)), float((logit.argmax(1) == y).float().mean())))
-    (lo, ao), (lr, ar), (lz, az) = res
-    return (lz - lr) / (lz - lo + 1e-8), (ar - az) / (ao - az + 1e-8)
+        pred = logit.argmax(1)
+        res.append((float(F.cross_entropy(logit, y)), float((pred == y).float().mean()), _bmac(pred, y)))
+    (lo, ao, bo), (lr, ar, br), (lz, az, bz) = res
+    return (lz - lr) / (lz - lo + 1e-8), (ar - az) / (ao - az + 1e-8), (br - bz) / (bo - bz + 1e-8)
 
 
 def prune(sae, d, counts):
@@ -140,8 +148,8 @@ def prune(sae, d, counts):
         keep = (counts > t).float()
         if keep.sum() == 0:
             continue
-        ce, acc = recovered(sae, d, 'val', keep)
-        curve.append((t, int(keep.sum()), ce, acc))
+        ce, acc, bmac = recovered(sae, d, 'val', keep)
+        curve.append((t, int(keep.sum()), ce, acc, bmac))
     return t0, curve
 
 
@@ -154,14 +162,14 @@ def evaluate(sae, d):
             h, xh = sae(x)
             r[f'recon_{s}'] = float(((x - xh) ** 2).mean())
             r[f'l0_{s}'] = float((h > 0).float().sum(1).mean())
-            r[f'rec_ce_{s}'], r[f'rec_acc_{s}'] = recovered(sae, d, s, ones)
+            r[f'rec_ce_{s}'], r[f'rec_acc_{s}'], r[f'rec_bmac_{s}'] = recovered(sae, d, s, ones)
         h_tr = sae.encode(d['x_train'])
     counts = (h_tr > 0).sum(0)
     thr, curve = prune(sae, d, counts)
     keep = counts > thr
     r.update(n_dead=int((counts == 0).sum()), n_pruned=int(((counts > 0) & ~keep).sum()), n_kept=int(keep.sum()), prune_threshold=thr)
-    for s in ('val', 'test'):
-        r[f'rec_ce_{s}_kept'], r[f'rec_acc_{s}_kept'] = recovered(sae, d, s, keep.float())
+    for s in ('train', 'val', 'test'):
+        r[f'rec_ce_{s}_kept'], r[f'rec_acc_{s}_kept'], r[f'rec_bmac_{s}_kept'] = recovered(sae, d, s, keep.float())
     return r, counts, keep, curve
 
 
@@ -248,7 +256,8 @@ def figures(out, runs, sel, detail, d, args):
     a = ax[1, 0]
     a.plot(pos, sel.rec_ce_val, 's-', c=orange, label='recovered CE (val 32)')
     a.plot(pos, sel.rec_acc_val, '^--', c='#6a4ce2', label='recovered accuracy (val 32)')
-    a.axhline(1, ls='--', c=gray, lw=1); a.set(title='Recovered CE / accuracy'); a.legend(frameon=False)
+    a.plot(pos, sel.rec_bmac_val, 'd:', c='#008a17', label='recovered BMAC (val 32)')
+    a.axhline(1, ls='--', c=gray, lw=1); a.set(title='Recovered CE / accuracy / BMAC'); a.legend(frameon=False)
     a = ax[1, 1]
     share, bottom = sel[['n_kept', 'n_pruned', 'n_dead']].div(sel.m, axis=0) * 100, np.zeros(len(sel))
     for c, col, lab in zip(('#008a17', '#f2a600', '#c9c9c9'), share, ('kept', 'pruned (rarely active)', 'dead')):
@@ -261,22 +270,36 @@ def figures(out, runs, sel, detail, d, args):
     fig.tight_layout(); fig.savefig(os.path.join(out, 'fig_summary.png'), dpi=150); plt.close(fig)
 
     lrs = sorted(runs.lr.unique())
-    colors = ['#9cc5f5', '#5a9fea', '#1f69c0', '#0d3566'][-len(lrs):]
-    fig, ax = plt.subplots(2, len(ms), figsize=(2.3 * len(ms) + 1, 5.4), sharex=True, squeeze=False)
+    palette = ['#9cc5f5', '#5a9fea', '#1f69c0', '#0d3566']
+    colors = palette[-len(lrs):] if len(lrs) <= len(palette) else plt.cm.Blues(np.linspace(0.35, 0.95, len(lrs)))
+    grid_rows = [
+        ('recon_val',    'reconstruction loss (val)', lambda m: mean_only,              (0, mean_only * 1.35)),
+        ('l0_train',     'L0 (train)',                lambda m: min(args.l0_max, m / 2), (0, None)),
+        ('rec_ce_val',   'recovered CE (val)',        lambda m: 1.0,                    (-0.05, 1.2)),
+        ('rec_acc_val',  'recovered acc (val)',       lambda m: 1.0,                    (-0.05, 1.2)),
+        ('rec_bmac_val', 'recovered BMAC (val)',      lambda m: 1.0,                    (-0.05, 1.2)),
+    ]
+    fig, ax = plt.subplots(len(grid_rows), len(ms), figsize=(2.3 * len(ms) + 1, 11.5), sharex=True, squeeze=False)
     for j, m in enumerate(ms):
         s = sel.iloc[j]
         for lr, c in zip(lrs, colors):
             g = runs[(runs.m == m) & (runs.lr == lr)].sort_values('l1')
-            ax[0, j].plot(g.l1, g.recon_val, '.-', c=c, label=f'lr {lr:.0e}'); ax[1, j].plot(g.l1, g.l0_train, '.-', c=c)
-        ax[0, j].plot(s.l1, s.recon_val, '*', c=orange, ms=13); ax[1, j].plot(s.l1, s.l0_train, '*', c=orange, ms=13)
-        ax[0, j].axhline(mean_only, ls='--', c=gray, lw=1); ax[0, j].set_ylim(0, mean_only * 1.35)
-        ax[1, j].axhline(min(args.l0_max, m / 2), ls='--', c=gray, lw=1)
-        ax[0, j].set_title(f'm = {m}'); ax[1, j].set(xscale='log', xlabel='lambda'); ax[1, j].set_ylim(0, None)
-    ax[0, 0].set_ylabel('reconstruction loss (val)'); ax[1, 0].set_ylabel('L0 (train)'); ax[0, 0].legend(frameon=False, fontsize=7)
-    fig.suptitle('star = selected, dashed = mean feature only (top) / L0 limit (bottom)', fontsize=10)
+            for r_idx, (col, _, _, _) in enumerate(grid_rows):
+                ax[r_idx, j].plot(g.l1, g[col], '.-', c=c, label=f'lr {lr:.0e}' if r_idx == 0 and j == 0 else None)
+        for r_idx, (col, _, ref_fn, ylim) in enumerate(grid_rows):
+            ax[r_idx, j].plot(s.l1, s[col], '*', c=orange, ms=13)
+            ax[r_idx, j].axhline(ref_fn(m), ls='--', c=gray, lw=1)
+            ax[r_idx, j].set_ylim(*ylim)
+            ax[r_idx, j].grid(axis='y', alpha=.2)
+        ax[0, j].set_title(f'm = {m}')
+        ax[-1, j].set(xscale='log', xlabel='lambda')
+    for r_idx, (_, ylabel, _, _) in enumerate(grid_rows):
+        ax[r_idx, 0].set_ylabel(ylabel)
+    ax[0, 0].legend(frameon=False, fontsize=7)
+    fig.suptitle('star = selected (min recon within L0 limit), dashed = mean feature / L0 limit / 1.0 (100% recovered)', fontsize=10)
     fig.tight_layout(); fig.savefig(os.path.join(out, 'fig_grid.png'), dpi=150); plt.close(fig)
 
-    ncol = 3; nrow = math.ceil(len(ms) / ncol)
+    ncol = min(3, len(ms)); nrow = math.ceil(len(ms) / ncol)
     fd, axd = plt.subplots(nrow, ncol, figsize=(11, 2.7 * nrow), squeeze=False)
     fp, axp = plt.subplots(nrow, ncol, figsize=(11, 2.7 * nrow), squeeze=False)
     n_tr = len(d['x_train'])
@@ -285,7 +308,7 @@ def figures(out, runs, sel, detail, d, args):
         groups = [counts[keep], counts[(counts > 0) & ~keep]]
         a.hist([np.log10(g / n_tr) for g in groups], bins=np.linspace(-2.6, 0, 27), stacked=True, color=['#008a17', '#f2a600'], label=['kept', 'pruned'])
         a.set_title(f'm = {m}  (dead {int((counts == 0).sum())})'); a.set(xlabel='log10(feature density)', ylabel='neurons', xlim=(-2.6, 0.05))
-        t, k, ce, _ = zip(*curve) if curve else ((), (), (), ())
+        t, k, ce, _, _ = zip(*curve) if curve else ((), (), (), (), ())
         b.plot(t, ce, '-', c=blue); b.axhline(1, ls='--', c=gray, lw=1)
         s = sel[sel.m == m].iloc[0]
         b.plot(s.prune_threshold, s.rec_ce_val_kept, '*', c=orange, ms=13)
@@ -354,7 +377,7 @@ def main():
         for i, r in enumerate(pool.imap_unordered(run_one, grid), 1):
             rows.append(r)
             say(f"[{i}/{len(grid)}] m={r['m']} lr={r['lr']:.0e} λ={r['l1']:.0e} | epoch {r['best_epoch']}/{r['last_epoch']} | 再構成 学習 {r['recon_train']:.3f} "
-                f"検証 {r['recon_val']:.3f} | L0 {r['l0_train']:.1f} | recCE {r['rec_ce_val']:.3f} | 残 {r['n_kept']} 除 {r['n_pruned']} 死 {r['n_dead']}")
+                f"検証 {r['recon_val']:.3f} | L0 {r['l0_train']:.1f} | recCE {r['rec_ce_val']:.3f} recBMAC {r['rec_bmac_val']:.3f} | 残 {r['n_kept']} 除 {r['n_pruned']} 死 {r['n_dead']}")
         runs = pd.DataFrame(rows).sort_values(['m', 'lr', 'l1']).reset_index(drop=True)
         runs.to_csv(os.path.join(out, 'runs.csv'), index=False)
         sel = select(runs, args.l0_max)
@@ -371,7 +394,9 @@ def main():
         neurons += [dict(m=s.m, neuron=j, n_active_train=int(c), density=c / len(d['x_train']), kept=int(k)) for j, (c, k) in enumerate(zip(counts, keep))]
     pd.DataFrame(neurons).to_csv(os.path.join(out, 'neurons.csv'), index=False)
     figures(out, runs, sel, detail, d, args)
-    cols = ['m', 'lr', 'l1', 'best_epoch', 'recon_train', 'recon_val', 'l0_train', 'rec_ce_val', 'rec_acc_val', 'n_kept', 'n_pruned', 'n_dead', 'rec_ce_val_kept']
+    cols = ['m', 'lr', 'l1', 'best_epoch', 'recon_train', 'recon_val', 'l0_train',
+            'rec_ce_val', 'rec_acc_val', 'rec_bmac_val', 'n_kept', 'n_pruned', 'n_dead',
+            'rec_ce_val_kept', 'rec_acc_val_kept', 'rec_bmac_val_kept']
     say('\nm ごとに選んだ設定\n' + sel[cols].to_string(index=False, float_format=lambda v: f'{v:.4g}'))
     say(f'\n出力先: {out}')
 
